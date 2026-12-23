@@ -82,6 +82,8 @@ svg .f{fill:currentColor}
 #diff p{margin:0 0 8px}ins{background:var(--add);text-decoration:none;border-radius:3px}del{background:var(--del);border-radius:3px}
 #verify{background:var(--gold);color:var(--goldink);border-radius:10px;padding:8px 12px;margin:8px 0;font-size:15px}
 .grow{flex:1}
+/* keyboard up: the panel sits at the top so the keyboard can't cover it */
+#reader.keys #dock{order:1;padding-bottom:0}#reader.keys #page{order:2}#reader.keys #prog{display:none}#reader.keys #words{min-height:58px;height:58px;margin-bottom:8px}#reader.keys #top{display:none}#reader.keys .at{-webkit-line-clamp:1;margin-bottom:6px}#reader.keys .panel h2{font-size:16px}#reader.keys .panel button{white-space:nowrap;padding-inline:12px;font-size:15px}
 /* dialogs */
 dialog{border:0;border-radius:20px;padding:22px;width:min(560px,calc(100vw - 24px));max-height:86vh;background:var(--page);color:var(--ink);overflow:auto}
 dialog::backdrop{background:#0009}
@@ -138,7 +140,7 @@ dialog .check input{width:22px;height:22px;accent-color:#7a2145;flex:none}
         <h2 id="lhead">Listening</h2>
         <p class="at" id="at"></p>
         <textarea id="words" aria-label="Your change" placeholder="Say or type the change: “Make that last sentence shorter”"></textarea>
-        <div class="row"><button id="done" class="gold grow">Make this change</button><button id="cancel" class="dark">Cancel</button></div>
+        <div class="row"><button id="done" class="gold grow">Make this change</button><button id="cancel" class="dark">Cancel</button><button id="retry" class="dark" hidden aria-label="Try the microphone">Use mic</button></div>
       </section>
       <section id="work" class="panel" hidden aria-live="polite">
         <h2 class="live">Working on your change</h2><p class="at" id="said"></p>
@@ -347,24 +349,27 @@ async function voiceInit(){if(!window.claude?.use)return;const t=await claude.us
 }
 
 /* ---------- listening ---------- */
-let dict=null,rec=null,base='',quiet,from=null,micOff=false,hearing=false,wasPlaying=false;
-const panel=n=>{for(const p of ['listen','work','result'])$(p).hidden=p!==n;$('ctl').hidden=n==='listen';$('change').hidden=n==='listen'};
+let dict=null,rec=null,base='',quiet,from=null,hearing=false,keyed=false,wasPlaying=false;
+const panel=n=>{for(const p of ['listen','work','result'])$(p).hidden=p!==n;$('ctl').hidden=n==='listen';if(n!=='listen')$('reader').classList.remove('keys');$('change').hidden=n==='listen'};
 const lhead=(t,live)=>{$('lhead').textContent=t;$('lhead').className=live?'live':''};
 const show=p=>{$('words').value=(base+(p?(base&&!/^\s/.test(p)?' ':'')+p:'')).trimStart();$('words').scrollTop=1e6};
 const hush=()=>{clearTimeout(quiet);if(cfg.auto&&hearing&&$('words').value.trim())quiet=setTimeout(send,4000)};
-const typed=m=>{hearing=false;clearTimeout(quiet);lhead(m||'Type your change, or tap the microphone on your keyboard',false)};
-function listen(){ // must run straight from the tap: the microphone is opened before anything is awaited
+// Two refusals on separate visits means this app never offers the microphone (the Claude iPhone app); one can just be the first-time question.
+const touchy=matchMedia('(pointer:coarse)').matches;let refused=ls.get('sr-micno',0),countedNo=false;
+const typed=m=>{hearing=false;clearTimeout(quiet);if(touchy)$('reader').classList.add('keys');$('retry').hidden=!(window.SpeechRecognition||window.webkitSpeechRecognition)||!!dict;
+  lhead(m||(touchy?(document.activeElement===$('words')?'Tap the microphone on your keyboard and speak':'Tap the box, then the microphone on your keyboard'):'Type your change'),false)};
+function listen(e,force){ // must run straight from the tap: the microphone is opened before anything is awaited
   if(!cur||!$('listen').hidden)return;wasPlaying=playing;from=units[pos]?{b:units[pos].b,s:units[pos].s}:null;pause();
-  base='';$('words').value='';panel('listen');$('at').textContent=units[pos]?'At: “'+units[pos].x.trim()+'”':'';lhead('Starting the microphone…',false);hearing=false;
+  base='';keyed=false;$('retry').hidden=true;$('words').value='';panel('listen');$('at').textContent=units[pos]?'At: “'+units[pos].x.trim()+'”':'';lhead('Starting the microphone…',false);hearing=false;
   const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
   if(dict)dict.start().catch(e=>{if($('listen').hidden)return;if(e.code==='not_granted'||e.code==='unavailable')dict=null;typed(e.code==='not_granted'?'The microphone is off for this page. Type your change':e.code==='stopped'?'Microphone stopped. Type, or cancel and try again':undefined)});
-  else if(SR&&!micOff){let done='';const r=rec=new SR();r.continuous=true;r.interimResults=true;r.lang=navigator.language||'en-US';
-    r.onstart=()=>{if(r===rec){hearing=true;lhead('Listening',true)}};
-    r.onresult=e=>{if(r!==rec)return;let p='';for(let i=e.resultIndex;i<e.results.length;i++){const x=e.results[i][0].transcript;if(e.results[i].isFinal){base+=(base&&!/^\s/.test(x)?' ':'')+x}else p+=x}show(p);hush()};
-    r.onerror=e=>{if(r!==rec||e.error==='no-speech')return;if(/not-allowed|service|capture/.test(e.error))micOff=true;rec=null;typed()};
+  else if(SR&&(force||refused<2)){const r=rec=new SR();r.continuous=true;r.interimResults=true;r.lang=navigator.language||'en-US';
+    r.onstart=()=>{if(r===rec){refused=0;ls.set('sr-micno',0);hearing=true;lhead('Listening',true)}};
+    r.onresult=e=>{if(r!==rec)return;let p='';base='';/* rebuilt each time: Safari can resend earlier phrases */for(let i=0;i<e.results.length;i++){const x=e.results[i][0].transcript;if(e.results[i].isFinal){base+=(base&&!/^\s/.test(x)?' ':'')+x}else p+=x}show(p);hush()};
+    r.onerror=e=>{if(r!==rec||e.error==='no-speech')return;if(/not-allowed|service|capture/.test(e.error)){if(!countedNo){countedNo=true;ls.set('sr-micno',++refused)}ls.set('sr-back',{id:cur.id,at:Date.now()})}rec=null;typed()};
     r.onend=()=>{if(r!==rec)return;rec=null;if($('words').value.trim()&&cfg.auto)send();else typed('Microphone stopped. Type, or make this change')};
     try{r.start()}catch{rec=null;typed()}}
-  else{typed();$('words').focus()}
+  else{if(touchy)$('reader').classList.add('keys');$('words').focus();typed()}
 }
 async function mute(){clearTimeout(quiet);hearing=false;if(rec){const r=rec;rec=null;try{r.stop()}catch{}}if(dict?.active())await Promise.race([dict.stop().catch(()=>{}),new Promise(r=>setTimeout(r,2500))])}
 let sending=false;
@@ -506,8 +511,11 @@ $('sample').onclick=()=>add('Sample: The Father Who Runs',fromText(SAMPLE));
 $('back').onclick=close;$('play').onclick=()=>playing?pause():(pos>=units.length-1&&(pos=0),play());$('prev').onclick=()=>seek(pos-1);$('next').onclick=()=>seek(pos+1);
 $('rate').onclick=()=>{const R=[.8,.9,1,1.15,1.3,1.5];cfg.rate=R[(R.indexOf(cfg.rate)+1)%R.length];saveCfg();$('rate').textContent=cfg.rate+'×';if(claudeVoice()&&playing&&tts.setRate)tts.setRate(cfg.rate);else if(playing)play()};
 $('text').onclick=e=>{const s=e.target.closest('[data-s]');if(s&&!String(getSelection()))seek(find(s.parentNode.dataset.b,+s.dataset.s))};
-$('change').onclick=listen;$('done').onclick=send;$('cancel').onclick=()=>{panel(jobs.length?'work':null);mute();if(wasPlaying)setTimeout(()=>!playing&&$('listen').hidden&&play(),300)};
-$('words').oninput=()=>{base=$('words').value;clearTimeout(quiet)};$('words').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
+$('change').onclick=()=>listen();$('done').onclick=send;$('cancel').onclick=()=>{panel(jobs.length?'work':null);mute();if(wasPlaying)setTimeout(()=>!playing&&$('listen').hidden&&play(),300)};
+$('words').oninput=e=>{clearTimeout(quiet);if(rec){const r=rec;rec=null;hearing=false;try{r.stop()}catch{}typed()}base=$('words').value;
+  // keyboard dictation arrives in whole words, typing in single letters: only dictation finishes by itself
+  if(!e.data||e.data.length===1||e.inputType?.startsWith('delete'))keyed=true;if(!keyed&&touchy&&cfg.auto&&base.trim().includes(' '))quiet=setTimeout(send,4000)};
+$('words').onfocus=()=>{if(touchy&&!hearing&&!rec&&!dict?.active())typed()};$('retry').onclick=()=>{const w=wasPlaying;panel(null);listen(null,true);wasPlaying=w};$('words').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
 $('abort').onclick=()=>{ctl?.abort();panel(null)};$('keep').onclick=()=>{panel(null);fresh=new Set();render();mark()};$('rundo').onclick=()=>undo();$('undo').onclick=()=>undo();$('hear').onclick=()=>{if(last){pos=Math.min(units.length-1,last.start);play()}};
 let editing=null;$('hand').onclick=()=>{const b=cur.blocks.find(b=>b.id===units[pos]?.b);if(!b)return;pause();editing=b.id;$('etext').value=b.x;$('edit').showModal()};
 $('ecancel').onclick=()=>$('edit').close();$('esave').onclick=()=>{const t=$('etext').value.trim(),a=clone(cur.blocks),i=a.findIndex(b=>b.id===editing);if(i>=0){if(t)a[i].x=t;else a.splice(i,1);if(a.length)commit(a,'','Edited by hand',new Set([editing]))}$('edit').close()};
@@ -521,13 +529,13 @@ $('mclose').onclick=()=>$('menu').close();$('menu').onclose=()=>{if(!cur)return;
 $('voice').onchange=e=>{cfg.voice=e.target.value;skipClaude=false;saveCfg()};$('size').onchange=e=>{cfg.size=+e.target.value;saveCfg()};$('auto').onchange=e=>{cfg.auto=e.target.checked;saveCfg()};$('readback').onchange=e=>{cfg.readback=e.target.checked;saveCfg()};
 $('word').onclick=saveWord;$('copy').onclick=()=>navigator.clipboard.writeText(plain()).then(()=>toast('Copied.'),()=>toast('Copying isn’t allowed here.'));
 addEventListener('keydown',e=>{if($('reader').hidden||e.target.closest('textarea,input,select,button,dialog')||e.metaKey||e.ctrlKey||e.altKey)return;
-  const f={' ':()=>$('play').click(),ArrowLeft:()=>seek(pos-1),ArrowRight:()=>seek(pos+1),m:listen,M:listen}[e.key];if(f){e.preventDefault();f()}});
+  const f={' ':()=>$('play').click(),ArrowLeft:()=>seek(pos-1),ArrowRight:()=>seek(pos+1),m:()=>listen(),M:()=>listen()}[e.key];if(f){e.preventDefault();f()}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)flush()});
 ui();window.speechSynthesis?.getVoices();voiceInit();dictInit();
 if(window.claude?.use)claude.use('sample').then(s=>sample=s,()=>{});
 const started=store();
 const hot=window.claude?.hot;
-const boot=async d=>{if(d?.paste){$('pastebox').hidden=false;$('pastetext').value=d.paste}if(!d?.id)return;for(let i=0;i<40&&!sermons.has(d.id);i++)await new Promise(r=>setTimeout(r,200));if(!cur&&sermons.has(d.id)){open(d.id);if(d.words){panel('listen');base=$('words').value=d.words;from=cur.pos;typed('Your change is still here')}}};
+const boot=async d=>{const back=ls.get('sr-back',null);ls.set('sr-back',null);if(!d?.id&&back&&Date.now()-back.at<120000)d={...d,id:back.id};/* allowing the microphone reloads the page */if(d?.paste){$('pastebox').hidden=false;$('pastetext').value=d.paste}if(!d?.id)return;for(let i=0;i<40&&!sermons.has(d.id);i++)await new Promise(r=>setTimeout(r,200));if(!cur&&sermons.has(d.id)){open(d.id);if(d.words){panel('listen');base=$('words').value=d.words;from=cur.pos;typed('Your change is still here')}}};
 hot?.snapshot?.(()=>({id:$('reader').hidden?null:cur?.id,words:$('listen').hidden?'':$('words').value,paste:$('pastetext').value}));
 hot?.ready?hot.ready(boot):boot(hot?.data);
 }
